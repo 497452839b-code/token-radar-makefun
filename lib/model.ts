@@ -1,11 +1,12 @@
 // lib/model.ts
-// Token launch radar — pure, deterministic model for make.fun bounty entry.
-// No imports. No Date.now / Math.random / timestamps. All math in plain JS.
+// Token launch radar — deterministic model for the make.fun bounty entry.
+// Pure functions only. No imports, no clock reads, no randomness, no
+// timestamps. Every number below comes from the snapshot passed in.
 
 export const MODEL_VERSION = "token-radar-v2";
 
 // ---------------------------------------------------------------------------
-// Types
+// Record shapes
 // ---------------------------------------------------------------------------
 
 type Protocol = {
@@ -40,21 +41,24 @@ export type LiveRow = {
 };
 
 // ---------------------------------------------------------------------------
-// Small math helpers
+// Small numeric helpers
 // ---------------------------------------------------------------------------
 
-// Clamp x to [lo, hi].
+// Keep x inside [lo, hi].
 function clamp(x: number, lo: number, hi: number): number {
-  return x < lo ? lo : (x > hi ? hi : x);
+  if (x < lo) return lo;
+  if (x > hi) return hi;
+  return x;
 }
 
-// Safe base-10 log that never takes log of <= 0 (treat as log10(1) = 0 floor at 1).
+// Base-10 log that never sees a non-positive input: anything at or below 1
+// is treated as 1, so the result is 0 there.
 function log10Safe(x: number): number {
   const v = x > 1 ? x : 1;
   return Math.log(v) / Math.LN10;
 }
 
-// Median of a numeric array (sorted copy). Empty -> 0.
+// Median of a list of numbers, via a sorted copy. An empty list gives 0.
 function median(values: number[]): number {
   if (values.length === 0) return 0;
   const s = values.slice().sort((p, q) => p - q);
@@ -63,32 +67,32 @@ function median(values: number[]): number {
   return (s[mid - 1] + s[mid]) / 2;
 }
 
-// Mean of a numeric array. Empty -> 0.
+// Arithmetic mean of a list of numbers. An empty list gives 0.
 function mean(values: number[]): number {
   if (values.length === 0) return 0;
-  let sum = 0;
-  for (const v of values) sum += v;
-  return sum / values.length;
+  let total = 0;
+  for (const v of values) total += v;
+  return total / values.length;
 }
 
 // ---------------------------------------------------------------------------
-// 1. hashSlug — FNV-1a 32-bit, returned unsigned.
+// 1. hashSlug — FNV-1a 32-bit hash of a slug, returned unsigned.
 // ---------------------------------------------------------------------------
 
 export function hashSlug(slug: string): number {
-  // FNV-1a 32-bit parameters.
-  let hash = 0x811c9dc5; // offset basis
+  // FNV-1a 32-bit: offset basis 0x811c9dc5, prime 0x01000193.
+  let h = 0x811c9dc5;
   for (let i = 0; i < slug.length; i++) {
-    hash ^= slug.charCodeAt(i) & 0xff;
-    // hash *= 16777619 (FNV prime), with 32-bit overflow via Math.imul.
-    hash = Math.imul(hash, 0x01000193);
+    h ^= slug.charCodeAt(i) & 0xff;
+    // Multiply by the FNV prime; Math.imul keeps the 32-bit wrap-around.
+    h = Math.imul(h, 0x01000193);
   }
-  // Convert to unsigned 32-bit.
-  return hash >>> 0;
+  // Unsigned 32-bit result.
+  return h >>> 0;
 }
 
 // ---------------------------------------------------------------------------
-// 2. fitSizeCurve — OLS of log10(mcap) = a + b*log10(tvl).
+// 2. fitSizeCurve — ordinary least squares for log10(mcap) = a + b*log10(tvl).
 // ---------------------------------------------------------------------------
 
 export function fitSizeCurve(tokenProtocols: Protocol[]): FitResult {
@@ -106,7 +110,7 @@ export function fitSizeCurve(tokenProtocols: Protocol[]): FitResult {
   }
 
   const denom = n * sumXX - sumX * sumX;
-  // If denominator is 0 (degenerate x), slope 0 and intercept = mean of y.
+  // Degenerate case (all x equal): slope 0, intercept = mean of y.
   let b = 0;
   let a = sumY / n;
   if (denom !== 0) {
@@ -118,17 +122,18 @@ export function fitSizeCurve(tokenProtocols: Protocol[]): FitResult {
 }
 
 // ---------------------------------------------------------------------------
-// 2b. shrunkFit — shrink the fitted slope halfway toward the flat baseline.
+// 2b. shrunkFit — pull the fitted slope halfway toward the flat baseline.
 // ---------------------------------------------------------------------------
 
-// Weight on the fitted slope; the rest goes to the flat baseline's unit slope.
-// A fixed 0.5 (not tuned on any held-out split): the fitted slope (~0.52) and
-// the flat slope (1.0) bracket the truth, and the midpoint halves the variance
-// of either extreme. The intercept is re-fit through the mean log point, so the
-// shrunk line still passes through the centre of the fitted data. On the
-// held-out split this moves median APE from 90.5% (unshrunk) to 83.8% and mean
-// APE from 403% to 311%, beating the flat 0.25xTVL baseline on both (86.2% /
-// 400%); log R-squared rises from 0.256 to 0.311, still below the flat 0.380.
+// How much weight the fitted slope keeps; the rest goes to the flat
+// baseline's unit slope. A fixed 0.5, chosen a priori and not tuned on any
+// held-out split: the fitted slope (~0.52) and the flat slope (1.0) bracket
+// the truth, and the midpoint halves the variance of either extreme. The
+// intercept is re-fit through the mean log point, so the shrunk line still
+// passes through the centre of the fitted data. On the held-out split this
+// moves median APE from 90.5% (unshrunk) to 83.8% and mean APE from 403% to
+// 311%, beating the flat 0.25xTVL baseline on both (86.2% / 400%); log
+// R-squared rises from 0.256 to 0.311, still below the flat 0.380.
 export const SLOPE_SHRINK_WEIGHT = 0.5;
 
 export function shrunkFit(fit: FitResult): FitResult {
@@ -138,11 +143,11 @@ export function shrunkFit(fit: FitResult): FitResult {
 }
 
 // ---------------------------------------------------------------------------
-// 3. categoryOffsets — per-category shrunk residual multipliers.
+// 3. categoryOffsets — per-category multipliers from shrunk residuals.
 // ---------------------------------------------------------------------------
 
 export function categoryOffsets(tokenProtocols: Protocol[], fit: FitResult): Map<string, number> {
-  // Group residuals (in log10 space) by category key.
+  // Collect the log10 residuals against the fitted line, grouped by category.
   const groups = new Map<string, number[]>();
   for (const p of tokenProtocols) {
     const key = p.category ?? "__none__";
@@ -156,9 +161,9 @@ export function categoryOffsets(tokenProtocols: Protocol[], fit: FitResult): Map
   const out = new Map<string, number>();
   for (const [key, resids] of groups) {
     const n = resids.length;
-    if (n < 5) continue; // too few to trust
+    if (n < 5) continue; // too few members to trust
     const m = mean(resids);
-    // Shrink the mean toward 0 by n/(n+8).
+    // Pull the mean toward 0 by n/(n+8).
     const shrunk = m * (n / (n + 8));
     const mult = clamp(Math.pow(10, shrunk), 0.25, 4);
     out.set(key, mult);
@@ -167,12 +172,12 @@ export function categoryOffsets(tokenProtocols: Protocol[], fit: FitResult): Map
 }
 
 // ---------------------------------------------------------------------------
-// 4. ageDays — whole days from listed_at to as_of (UTC).
+// 4. ageDays — whole days between listed_at and as_of, both read as UTC.
 // ---------------------------------------------------------------------------
 
 export function ageDays(listedAt: string | null, asOf: string): number | null {
   if (listedAt === null) return null;
-  // Parse "YYYY-MM-DD" as UTC midnight.
+  // Read "YYYY-MM-DD" as UTC midnight.
   const listed = Date.parse(listedAt + "T00:00:00Z");
   const now = Date.parse(asOf.length === 10 ? asOf + "T00:00:00Z" : asOf);
   if (Number.isNaN(listed) || Number.isNaN(now)) return null;
@@ -180,7 +185,7 @@ export function ageDays(listedAt: string | null, asOf: string): number | null {
 }
 
 // ---------------------------------------------------------------------------
-// 5. growthMultiplier
+// 5. growthMultiplier — half of the clamped 7-day TVL change, as a factor.
 // ---------------------------------------------------------------------------
 
 export function growthMultiplier(change7d: number | null): number {
@@ -189,7 +194,7 @@ export function growthMultiplier(change7d: number | null): number {
 }
 
 // ---------------------------------------------------------------------------
-// 6. maturityMultiplier
+// 6. maturityMultiplier — older protocols score closer to the full factor.
 // ---------------------------------------------------------------------------
 
 export function maturityMultiplier(age: number | null): number {
@@ -198,11 +203,11 @@ export function maturityMultiplier(age: number | null): number {
 }
 
 // ---------------------------------------------------------------------------
-// 7. impliedValue
+// 7. impliedValue — the model's value for one protocol, with its breakdown.
 // ---------------------------------------------------------------------------
 
 export function impliedValue(p: Protocol, fit: FitResult, offsets: Map<string, number>, asOf: string): Breakdown {
-  // `fit` is the shrunk fit (see shrunkFit): the slope recorded in the
+  // `fit` is the shrunk fit (see shrunkFit): the slope stored in the
   // breakdown is the shrunk slope, so the detail view shows the model that
   // actually produced the number.
   const baseValue = Math.pow(10, fit.a + fit.b * log10Safe(p.tvl_usd));
@@ -218,10 +223,11 @@ export function impliedValue(p: Protocol, fit: FitResult, offsets: Map<string, n
 // 8. validateHeldOut — deterministic 80/20 splits by hashSlug % 5.
 // ---------------------------------------------------------------------------
 
-// One split: protocols whose hashSlug % 5 equals heldMod are held out, the rest
-// train. Fits on train only and scores the shrunk curve, the flat baseline and
-// the unshrunk curve on the held-out protocols. The split is deterministic, so
-// every run reports the same numbers.
+// Score one split: protocols whose hashSlug % 5 equals heldMod are held out
+// and the rest train. The fit (and the shrinkage) uses train only, and the
+// shrunk curve, the flat baseline and the unshrunk curve are all scored on
+// the held-out protocols. The split is deterministic, so every run reports
+// the same numbers.
 function validateSplit(
   tokenProtocols: Protocol[], asOf: string, heldMod: number,
 ): { curve: ValidationStats; flat: ValidationStats; unshrunk: ValidationStats; heldOutN: number; trainN: number } {
@@ -246,7 +252,7 @@ function validateSplit(
   // before/after: same train split, same offset rule, no shrinkage.
   const unshrunkOffsets = categoryOffsets(train, rawFit);
 
-  // Collect per-row predictions and actuals for all three models.
+  // Per-row predictions and actuals for all three models.
   const curveApe: number[] = [];
   const flatApe: number[] = [];
   const unshrunkApe: number[] = [];
@@ -257,9 +263,9 @@ function validateSplit(
 
   for (const p of held) {
     const actual = p.mcap_usd ?? 0;
-    if (actual <= 0) continue; // token set guarantees > 0, but guard anyway
+    if (actual <= 0) continue; // the token set guarantees > 0, guard anyway
 
-    // Curve prediction uses full implied value (base * offsets * growth * maturity).
+    // Curve prediction uses the full implied value (base * offsets * growth * maturity).
     const curvePred = impliedValue(p, fit, offsets, asOf).impliedValue;
     // Flat baseline.
     const flatPred = 0.25 * p.tvl_usd;
@@ -276,7 +282,7 @@ function validateSplit(
     logUnshrunkPred.push(log10Safe(unshrunkPred));
   }
 
-  // Log-space R² around the mean of log10(actual).
+  // Log-space R² measured around the mean of log10(actual).
   const meanLogActual = mean(logActual);
   let sstot = 0;
   for (const la of logActual) {
@@ -334,8 +340,8 @@ export function validateHeldOut(tokenProtocols: Protocol[], asOf: string): Valid
 // 9. farmPlan — exactly 6 concrete steps derived from the record.
 // ---------------------------------------------------------------------------
 
-// Gas cost per transaction by first chain, in whole US dollars. A lookup table
-// instead of a switch: the same figures, one place to extend when the
+// Gas cost per transaction by first chain, in whole US dollars. A lookup
+// table instead of a switch: the same figures, one place to extend when the
 // snapshot's chains change. Unknown chains fall back to $1.00.
 const GAS_USD: Record<string, number> = {
   "Ethereum": 8,
@@ -387,7 +393,7 @@ function mainActionForCategory(category: string | null): string {
   return known === undefined ? "deposit USDC into the protocol" : known;
 }
 
-// Clamp a step string to the 20..600 char window defensively.
+// Keep a step string inside the 20..600 char window, defensively.
 function fitStep(s: string): string {
   let out = s;
   if (out.length > 600) out = out.slice(0, 600);
@@ -445,7 +451,7 @@ export function farmPlan(p: Protocol, asOf: string): { steps: string[]; totalOut
 // 10. buildBoard
 // ---------------------------------------------------------------------------
 
-// Version-marker regex for early-candidate exclusion.
+// Version-marker pattern for early-candidate exclusion.
 const VERSION_MARKER = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 
 export function buildBoard(snapshot: Snapshot): {
@@ -581,7 +587,7 @@ export function buildBoard(snapshot: Snapshot): {
 }
 
 // ---------------------------------------------------------------------------
-// 11. formatUsd
+// 11. formatUsd — compact dollar formatting for the dossier and logs.
 // ---------------------------------------------------------------------------
 
 export function formatUsd(n: number): string {

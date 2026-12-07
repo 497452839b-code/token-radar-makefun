@@ -10,7 +10,7 @@
     return;
   }
 
-  // ---- Formatters ----
+  // ---- Value formatters ----
   function fmtUsd(n) {
     if (n == null || isNaN(n)) return '—';
     if (n >= 1e9) return '$' + (n / 1e9).toFixed(2) + 'B';
@@ -34,6 +34,7 @@
     if (n == null || isNaN(n)) return '—';
     return '$' + Number(n).toFixed(2);
   }
+  // Escape a string for safe insertion into HTML.
   function esc(s) {
     if (s == null) return '';
     return String(s)
@@ -57,7 +58,7 @@
     meta.protocol_count + ' protocols · ' + meta.watchlist_count + ' watchlist · ' +
     meta.board_rows + ' board rows · ' + meta.live_rows + ' live tokens';
 
-  // ---- Populate filter dropdowns ----
+  // ---- Fill the filter dropdowns ----
   var fCat = document.getElementById('f-cat');
   var fChain = document.getElementById('f-chain');
 
@@ -91,49 +92,49 @@
   rows.forEach(function (r) { rowBySlug[r.slug] = r; });
 
   // ---- Filtering ----
-  // One predicate per control; a row shows only when every active control
-  // passes it. Search matches name or slug, case-insensitively.
+  // A row is shown only if it passes every active control. Each control has
+  // its own check below; search looks at name and slug, case-insensitively.
   function applyFilters() {
     var q = document.getElementById('q').value.trim().toLowerCase();
     var cat = fCat.value;
     var chain = fChain.value;
-    var watch = document.getElementById('f-watch').checked;
+    var watchOnly = document.getElementById('f-watch').checked;
     var minTvlRaw = document.getElementById('f-min-tvl').value;
     var minTvl = parseFloat(minTvlRaw);
     var hasMin = !(minTvlRaw === '' || isNaN(minTvl));
 
-    function matchesQuery(r) {
+    function okQuery(r) {
       if (!q) return true;
       var hay = (r.name + ' ' + r.slug).toLowerCase();
       return hay.indexOf(q) !== -1;
     }
-    function matchesCategory(r) {
+    function okCategory(r) {
       if (!cat) return true;
       if (cat === '__none__') return r.category == null;
       return r.category === cat;
     }
-    function matchesChain(r) {
+    function okChain(r) {
       if (!chain) return true;
       return (r.chains || []).some(function (c) { return c === chain; });
     }
-    function matchesWatch(r) {
-      return !watch || r.watchlist;
+    function okWatch(r) {
+      return !watchOnly || r.watchlist;
     }
-    function matchesMinTvl(r) {
+    function okMinTvl(r) {
       return !hasMin || (r.tvl_usd != null && r.tvl_usd >= minTvl);
     }
 
     return rows.filter(function (r) {
-      return matchesQuery(r) && matchesCategory(r) && matchesChain(r) &&
-        matchesWatch(r) && matchesMinTvl(r);
+      return okQuery(r) && okCategory(r) && okChain(r) &&
+        okWatch(r) && okMinTvl(r);
     });
   }
 
   // ---- Sorting ----
-  // Compare two values for the active sort key. Name and category sort
+  // Compare two values under the active sort key. Name and category sort
   // alphabetically (case-insensitive); change_7d and age_days put nulls last
-  // whatever the direction; everything else sorts numerically with null as 0.
-  // Equal keys fall back to slug ascending, so the order is stable.
+  // no matter the direction; everything else sorts numerically with null
+  // counted as 0. Ties fall back to slug ascending, so the order is stable.
   function compareForSort(a, b) {
     var key = sortState.key;
     var va = a[key], vb = b[key];
@@ -143,10 +144,10 @@
       return sa < sb ? -1 : (sa > sb ? 1 : 0);
     }
     if (key === 'change_7d' || key === 'age_days') {
-      var an = (va == null), bn = (vb == null);
-      if (an && bn) return 0;
-      if (an) return 1;   // nulls last regardless of dir
-      if (bn) return -1;
+      var aNull = (va == null), bNull = (vb == null);
+      if (aNull && bNull) return 0;
+      if (aNull) return 1;   // nulls last regardless of dir
+      if (bNull) return -1;
       return va < vb ? -1 : (va > vb ? 1 : 0);
     }
     va = va == null ? 0 : va;
@@ -171,6 +172,7 @@
   var boardEmpty = document.getElementById('board-empty');
   var resultCount = document.getElementById('result-count');
 
+  // Short chain list for a row: first two chains, then "+N" for the rest.
   function chainLabel(chains) {
     chains = chains || [];
     if (!chains.length) return '—';
@@ -182,9 +184,8 @@
   function renderBoard() {
     var filtered = applyFilters();
     var sorted = sortRows(filtered);
-    var html = sorted.map(function (r) {
-      return rowHtml(r);
-    }).join('');
+    var html = '';
+    for (var i = 0; i < sorted.length; i++) html += rowHtml(sorted[i]);
     boardBody.innerHTML = html;
     resultCount.textContent = sorted.length + ' of 200 shown';
     boardEmpty.style.display = sorted.length ? 'none' : '';
@@ -238,9 +239,10 @@
     var wShrink = (meta.shrink_weight != null) ? meta.shrink_weight : 0.5;
     var rawSlope = (b.slopeShrunk != null && wShrink > 0)
       ? ((b.slopeShrunk - (1 - wShrink)) / wShrink).toFixed(3) : '—';
-    var steps = (r.farm_steps || []).map(function (s) {
-      return '<li>' + esc(s) + '</li>';
-    }).join('');
+    var steps = '';
+    (r.farm_steps || []).forEach(function (s) {
+      steps += '<li>' + esc(s) + '</li>';
+    });
 
     var html = '<h2>' + esc(r.name) + pill +
       '<br><span class="muted">' + esc(r.slug) + '</span></h2>' +
@@ -265,6 +267,7 @@
     history.replaceState(null, '', '#detail=' + encodeURIComponent(slug));
   }
 
+  // One label/value row inside the breakdown box.
   function brow(label, val) {
     return '<div class="row"><span class="k">' + esc(label) +
       '</span><span class="v">' + val + '</span></div>';
@@ -277,6 +280,7 @@
   }
 
   // ---- Live view ----
+  // The top token-bearing protocols, ranked by market cap in the data.
   function renderLive() {
     var body = document.getElementById('live-body');
     var html = '';
@@ -311,10 +315,12 @@
     var s2un = second.unshrunk || {};
     var w = (validation.shrinkWeight != null) ? validation.shrinkWeight : 0.5;
 
+    // One stat tile: value on top, label below.
     function st(label, val) {
       return '<div class="stat"><div class="sv">' + val +
         '</div><div class="sl">' + esc(label) + '</div></div>';
     }
+    // A fraction (0.838) shown as a percentage ("83.8%").
     function pct1(x) { return (x == null || isNaN(x)) ? '—' : (x * 100).toFixed(1) + '%'; }
     function r2(x) { return (x == null || isNaN(x)) ? '—' : x.toFixed(3); }
 
@@ -411,6 +417,8 @@
   }
 
   // ---- Hash / deep-linking ----
+  // #detail=<slug> opens that protocol; #filter=watchlist or
+  // #filter=category:<name> applies the matching filter.
   function applyHash() {
     var h = location.hash.replace(/^#/, '');
     if (!h) return;
