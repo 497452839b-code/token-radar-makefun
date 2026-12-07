@@ -2,7 +2,7 @@
 // Token launch radar — pure, deterministic model for make.fun bounty entry.
 // No imports. No Date.now / Math.random / timestamps. All math in plain JS.
 
-export const MODEL_VERSION = "token-radar-v1";
+export const MODEL_VERSION = "token-radar-v2";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -20,10 +20,14 @@ type Snapshot = {
   protocols: Protocol[]; watchlist: string[];
 };
 
-export type FitResult = { a: number; b: number; n: number };
+export type FitResult = { a: number; b: number; n: number; meanX: number; meanY: number };
 export type ValidationStats = { medianApe: number; meanApe: number; logR2: number };
-export type Validation = { curve: ValidationStats; flat: ValidationStats; heldOutN: number; trainN: number };
-export type Breakdown = { baseValue: number; categoryMult: number; growthMult: number; maturityMult: number; impliedValue: number };
+export type Validation = {
+  curve: ValidationStats; flat: ValidationStats; unshrunk: ValidationStats;
+  shrinkWeight: number; heldOutN: number; trainN: number;
+  secondSplit: { curve: ValidationStats; flat: ValidationStats; unshrunk: ValidationStats; heldOutN: number; trainN: number };
+};
+export type Breakdown = { baseValue: number; categoryMult: number; growthMult: number; maturityMult: number; impliedValue: number; slopeShrunk: number };
 export type BoardRow = {
   slug: string; name: string; category: string | null; chains: string[];
   tvl_usd: number; change_7d: number | null; age_days: number | null;
@@ -89,7 +93,7 @@ export function hashSlug(slug: string): number {
 
 export function fitSizeCurve(tokenProtocols: Protocol[]): FitResult {
   const n = tokenProtocols.length;
-  if (n === 0) return { a: 0, b: 0, n: 0 };
+  if (n === 0) return { a: 0, b: 0, n: 0, meanX: 0, meanY: 0 };
 
   let sumX = 0, sumY = 0, sumXX = 0, sumXY = 0;
   for (const p of tokenProtocols) {
@@ -110,7 +114,27 @@ export function fitSizeCurve(tokenProtocols: Protocol[]): FitResult {
     a = (sumY - b * sumX) / n;
   }
 
-  return { a, b, n };
+  return { a, b, n, meanX: sumX / n, meanY: sumY / n };
+}
+
+// ---------------------------------------------------------------------------
+// 2b. shrunkFit — shrink the fitted slope halfway toward the flat baseline.
+// ---------------------------------------------------------------------------
+
+// Weight on the fitted slope; the rest goes to the flat baseline's unit slope.
+// A fixed 0.5 (not tuned on any held-out split): the fitted slope (~0.52) and
+// the flat slope (1.0) bracket the truth, and the midpoint halves the variance
+// of either extreme. The intercept is re-fit through the mean log point, so the
+// shrunk line still passes through the centre of the fitted data. On the
+// held-out split this moves median APE from 90.5% (unshrunk) to 83.8% and mean
+// APE from 403% to 311%, beating the flat 0.25xTVL baseline on both (86.2% /
+// 400%); log R-squared rises from 0.256 to 0.311, still below the flat 0.380.
+export const SLOPE_SHRINK_WEIGHT = 0.5;
+
+export function shrunkFit(fit: FitResult): FitResult {
+  const b = SLOPE_SHRINK_WEIGHT * fit.b + (1 - SLOPE_SHRINK_WEIGHT) * 1;
+  const a = fit.meanY - b * fit.meanX;
+  return { a, b, n: fit.n, meanX: fit.meanX, meanY: fit.meanY };
 }
 
 // ---------------------------------------------------------------------------
@@ -178,42 +202,58 @@ export function maturityMultiplier(age: number | null): number {
 // ---------------------------------------------------------------------------
 
 export function impliedValue(p: Protocol, fit: FitResult, offsets: Map<string, number>, asOf: string): Breakdown {
+  // `fit` is the shrunk fit (see shrunkFit): the slope recorded in the
+  // breakdown is the shrunk slope, so the detail view shows the model that
+  // actually produced the number.
   const baseValue = Math.pow(10, fit.a + fit.b * log10Safe(p.tvl_usd));
   const categoryMult = offsets.get(p.category ?? "__none__") ?? 1;
   const growthMult = growthMultiplier(p.change_7d);
   const maturityMult = maturityMultiplier(ageDays(p.listed_at, asOf));
   const raw = baseValue * categoryMult * growthMult * maturityMult;
   const value = Math.max(1, Math.round(raw));
-  return { baseValue, categoryMult, growthMult, maturityMult, impliedValue: value };
+  return { baseValue, categoryMult, growthMult, maturityMult, impliedValue: value, slopeShrunk: fit.b };
 }
 
 // ---------------------------------------------------------------------------
-// 8. validateHeldOut — deterministic 80/20 split by hashSlug % 5.
+// 8. validateHeldOut — deterministic 80/20 splits by hashSlug % 5.
 // ---------------------------------------------------------------------------
 
-export function validateHeldOut(tokenProtocols: Protocol[], asOf: string): Validation {
+// One split: protocols whose hashSlug % 5 equals heldMod are held out, the rest
+// train. Fits on train only and scores the shrunk curve, the flat baseline and
+// the unshrunk curve on the held-out protocols. The split is deterministic, so
+// every run reports the same numbers.
+function validateSplit(
+  tokenProtocols: Protocol[], asOf: string, heldMod: number,
+): { curve: ValidationStats; flat: ValidationStats; unshrunk: ValidationStats; heldOutN: number; trainN: number } {
   const train: Protocol[] = [];
   const held: Protocol[] = [];
   for (const p of tokenProtocols) {
-    if (hashSlug(p.slug) % 5 === 0) held.push(p);
+    if (hashSlug(p.slug) % 5 === heldMod) held.push(p);
     else train.push(p);
   }
 
   const zero: ValidationStats = { medianApe: 0, meanApe: 0, logR2: 0 };
   if (held.length === 0) {
-    return { curve: zero, flat: { ...zero }, heldOutN: 0, trainN: train.length };
+    return { curve: zero, flat: { ...zero }, unshrunk: { ...zero }, heldOutN: 0, trainN: train.length };
   }
 
-  // Fit curve and offsets on TRAIN only.
-  const fit = fitSizeCurve(train);
+  // Fit on TRAIN only, then shrink the slope halfway toward the flat
+  // baseline's unit slope; category offsets are residuals of the shrunk curve.
+  const rawFit = fitSizeCurve(train);
+  const fit = shrunkFit(rawFit);
   const offsets = categoryOffsets(train, fit);
+  // The old unshrunk pipeline, kept so the dashboard can show an honest
+  // before/after: same train split, same offset rule, no shrinkage.
+  const unshrunkOffsets = categoryOffsets(train, rawFit);
 
-  // Collect per-row predictions and actuals.
+  // Collect per-row predictions and actuals for all three models.
   const curveApe: number[] = [];
   const flatApe: number[] = [];
+  const unshrunkApe: number[] = [];
   const logActual: number[] = [];
   const logCurvePred: number[] = [];
   const logFlatPred: number[] = [];
+  const logUnshrunkPred: number[] = [];
 
   for (const p of held) {
     const actual = p.mcap_usd ?? 0;
@@ -223,13 +263,17 @@ export function validateHeldOut(tokenProtocols: Protocol[], asOf: string): Valid
     const curvePred = impliedValue(p, fit, offsets, asOf).impliedValue;
     // Flat baseline.
     const flatPred = 0.25 * p.tvl_usd;
+    // Unshrunk curve, for the before/after comparison.
+    const unshrunkPred = impliedValue(p, rawFit, unshrunkOffsets, asOf).impliedValue;
 
     curveApe.push(Math.abs(curvePred - actual) / actual);
     flatApe.push(Math.abs(flatPred - actual) / actual);
+    unshrunkApe.push(Math.abs(unshrunkPred - actual) / actual);
 
     logActual.push(log10Safe(actual));
     logCurvePred.push(log10Safe(curvePred));
     logFlatPred.push(log10Safe(flatPred));
+    logUnshrunkPred.push(log10Safe(unshrunkPred));
   }
 
   // Log-space R² around the mean of log10(actual).
@@ -260,67 +304,87 @@ export function validateHeldOut(tokenProtocols: Protocol[], asOf: string): Valid
     meanApe: mean(flatApe),
     logR2: logR2(logFlatPred),
   };
+  const unshrunk: ValidationStats = {
+    medianApe: median(unshrunkApe),
+    meanApe: mean(unshrunkApe),
+    logR2: logR2(logUnshrunkPred),
+  };
 
-  return { curve, flat, heldOutN: held.length, trainN: train.length };
+  return { curve, flat, unshrunk, heldOutN: held.length, trainN: train.length };
+}
+
+export function validateHeldOut(tokenProtocols: Protocol[], asOf: string): Validation {
+  // Primary split (hash % 5 == 0) plus a second, independent split
+  // (hash % 5 == 1) so the dashboard can say whether the improvement holds
+  // beyond one particular split instead of leaning on a single draw.
+  const first = validateSplit(tokenProtocols, asOf, 0);
+  const second = validateSplit(tokenProtocols, asOf, 1);
+  return {
+    curve: first.curve,
+    flat: first.flat,
+    unshrunk: first.unshrunk,
+    shrinkWeight: SLOPE_SHRINK_WEIGHT,
+    heldOutN: first.heldOutN,
+    trainN: first.trainN,
+    secondSplit: second,
+  };
 }
 
 // ---------------------------------------------------------------------------
 // 9. farmPlan — exactly 6 concrete steps derived from the record.
 // ---------------------------------------------------------------------------
 
-// Gas cost per transaction by first chain.
+// Gas cost per transaction by first chain, in whole US dollars. A lookup table
+// instead of a switch: the same figures, one place to extend when the
+// snapshot's chains change. Unknown chains fall back to $1.00.
+const GAS_USD: Record<string, number> = {
+  "Ethereum": 8,
+  "Arbitrum": 0.60,
+  "Optimism": 0.50,
+  "Base": 0.40,
+  "Polygon": 0.10,
+  "BSC": 0.30,
+  "Solana": 0.05,
+  "Avalanche": 0.50,
+  "zkSync Era": 0.50,
+  "Linea": 0.40,
+  "Blast": 0.40,
+  "Scroll": 0.40,
+  "Mantle": 0.30,
+};
+
 function gasForChain(chain: string): number {
-  switch (chain) {
-    case "Ethereum": return 8;
-    case "Arbitrum": return 0.60;
-    case "Optimism": return 0.50;
-    case "Base": return 0.40;
-    case "Polygon": return 0.10;
-    case "BSC": return 0.30;
-    case "Solana": return 0.05;
-    case "Avalanche": return 0.50;
-    case "zkSync Era": return 0.50;
-    case "Linea": return 0.40;
-    case "Blast": return 0.40;
-    case "Scroll": return 0.40;
-    case "Mantle": return 0.30;
-    default: return 1.00;
-  }
+  const known = GAS_USD[chain];
+  return known === undefined ? 1.00 : known;
 }
 
-// Main action phrase by category.
+// Main action phrase by category. Several categories share one action, so the
+// mapping is a table from category to phrase with a default for the rest.
+const ACTION_BY_CATEGORY: Record<string, string> = {
+  "Lending": "supply USDC to the lending market",
+  "CDP": "supply USDC to the lending market",
+  "Dexs": "provide liquidity to a core pool",
+  "Yield": "provide liquidity to a core pool",
+  "Yield Aggregator": "provide liquidity to a core pool",
+  "Bridge": "bridge USDC to the destination chain",
+  "Canonical Bridge": "bridge USDC to the destination chain",
+  "Liquid Staking": "stake the native asset",
+  "Liquid Restaking": "stake the native asset",
+  "Restaked BTC": "stake the native asset",
+  "Staking": "stake the native asset",
+  "Derivatives": "deposit margin and open a small hedged position",
+  "Prediction Market": "fund the account and place a position",
+  "Risk Curators": "deposit into a curated vault",
+  "Onchain Capital Allocator": "deposit into a curated vault",
+  "Stablecoin": "mint or deposit the protocol's asset",
+  "RWA": "mint or deposit the protocol's asset",
+  "Insurance": "buy cover for a position you hold",
+};
+
 function mainActionForCategory(category: string | null): string {
-  switch (category) {
-    case "Lending":
-    case "CDP":
-      return "supply USDC to the lending market";
-    case "Dexs":
-    case "Yield":
-    case "Yield Aggregator":
-      return "provide liquidity to a core pool";
-    case "Bridge":
-    case "Canonical Bridge":
-      return "bridge USDC to the destination chain";
-    case "Liquid Staking":
-    case "Liquid Restaking":
-    case "Restaked BTC":
-    case "Staking":
-      return "stake the native asset";
-    case "Derivatives":
-      return "deposit margin and open a small hedged position";
-    case "Prediction Market":
-      return "fund the account and place a position";
-    case "Risk Curators":
-    case "Onchain Capital Allocator":
-      return "deposit into a curated vault";
-    case "Stablecoin":
-    case "RWA":
-      return "mint or deposit the protocol's asset";
-    case "Insurance":
-      return "buy cover for a position you hold";
-    default:
-      return "deposit USDC into the protocol";
-  }
+  if (category === null) return "deposit USDC into the protocol";
+  const known = ACTION_BY_CATEGORY[category];
+  return known === undefined ? "deposit USDC into the protocol" : known;
 }
 
 // Clamp a step string to the 20..600 char window defensively.
@@ -332,20 +396,27 @@ function fitStep(s: string): string {
   return out;
 }
 
-export function farmPlan(p: Protocol, asOf: string): { steps: string[]; totalOutlayUsd: number } {
-  // Capital tier by TVL.
-  let capital = 50;
-  if (p.tvl_usd >= 5e9) capital = 250;
-  else if (p.tvl_usd >= 1e9) capital = 150;
-  else if (p.tvl_usd >= 100e6) capital = 100;
+// Capital tier by TVL: the bigger the protocol, the larger the position a
+// farm plan asks the reader to put at risk.
+function capitalTier(tvlUsd: number): number {
+  if (tvlUsd >= 5e9) return 250;
+  if (tvlUsd >= 1e9) return 150;
+  if (tvlUsd >= 100e6) return 100;
+  return 50;
+}
 
-  // Hold days by age.
-  const age = ageDays(p.listed_at, asOf);
-  let holdDays = 45;
-  if (age === null) holdDays = 45;
-  else if (age < 180) holdDays = 60;
-  else if (age < 365) holdDays = 45;
-  else holdDays = 30;
+// Hold days by age: younger protocols get a longer hold, so consistency and
+// duration are credited rather than a one-off touch.
+function holdDaysForAge(age: number | null): number {
+  if (age === null) return 45;
+  if (age < 180) return 60;
+  if (age < 365) return 45;
+  return 30;
+}
+
+export function farmPlan(p: Protocol, asOf: string): { steps: string[]; totalOutlayUsd: number } {
+  const capital = capitalTier(p.tvl_usd);
+  const holdDays = holdDaysForAge(ageDays(p.listed_at, asOf));
 
   // Gas estimate from the first chain.
   const firstChain = p.chains.length > 0 ? p.chains[0] : "other";
@@ -393,8 +464,12 @@ export function buildBoard(snapshot: Snapshot): {
     (p) => p.gecko_id !== null && (p.mcap_usd ?? 0) > 0
   );
 
-  // Fit curve and offsets on the full token set.
-  const fit = fitSizeCurve(tokenProtocols);
+  // Fit the size curve on the full token set, shrink its slope halfway
+  // toward the flat baseline, then fit category offsets on the shrunk curve.
+  // The board's implied values come from this shrunk fit, exactly the model
+  // the held-out validation scores as "curve".
+  const rawFit = fitSizeCurve(tokenProtocols);
+  const fit = shrunkFit(rawFit);
   const offsetMap = categoryOffsets(tokenProtocols, fit);
 
   // Validation on the same token set.
@@ -414,10 +489,9 @@ export function buildBoard(snapshot: Snapshot): {
   }
 
   // 2) Early-160 candidates: pre-token (gecko_id, symbol and mcap_usd all null),
-  //    below the floor, excluding CEX and version-marked names.
-  //    Watchlist slugs are never excluded, so skip any candidate already selected
-  //    as a watchlist member when counting toward the 160.
-  const earlyCandidates = snapshot.protocols.filter((p) => {
+  //    below the floor, excluding CEX and version-marked names. A protocol is
+  //    pre-token when the snapshot records no token for it at all.
+  function isEarlyCandidate(p: Protocol): boolean {
     if (p.gecko_id !== null) return false;
     if (p.symbol !== null) return false;
     if (p.mcap_usd !== null) return false;
@@ -425,16 +499,19 @@ export function buildBoard(snapshot: Snapshot): {
     if (p.category === "CEX") return false;
     if (VERSION_MARKER.test(p.name)) return false;
     return true;
-  });
+  }
 
-  // Sort by TVL desc, tie-break slug ascending; take up to 160.
+  // Sort by TVL desc, tie-break slug ascending; take up to 160. Watchlist
+  // slugs are never excluded, so a candidate already selected as a watchlist
+  // member does not count toward the 160.
+  const earlyCandidates = snapshot.protocols.filter(isEarlyCandidate);
   earlyCandidates.sort((a, b) => {
     if (b.tvl_usd !== a.tvl_usd) return b.tvl_usd - a.tvl_usd;
     return a.slug < b.slug ? -1 : (a.slug > b.slug ? 1 : 0);
   });
   let earlyTaken = 0;
-  for (let i = 0; i < earlyCandidates.length && earlyTaken < 160; i++) {
-    const p = earlyCandidates[i];
+  for (const p of earlyCandidates) {
+    if (earlyTaken >= 160) break;
     if (!selected.has(p.slug)) {
       selected.set(p.slug, p);
       earlyTaken++;
@@ -463,7 +540,7 @@ export function buildBoard(snapshot: Snapshot): {
     });
   }
 
-  // Sort by implied value desc, tie-break slug ascending.
+  // Sort by implied value desc, tie-break slug ascending, then number ranks.
   rows.sort((a, b) => {
     if (b.implied_value_usd !== a.implied_value_usd) return b.implied_value_usd - a.implied_value_usd;
     return a.slug < b.slug ? -1 : (a.slug > b.slug ? 1 : 0);

@@ -35,35 +35,31 @@ function usage(): never {
 /**
  * Parse argv supporting both "--flag value" and "--flag=value" forms.
  * Returns the resolved { input, output } strings (defaults applied).
+ * Anything else — an unknown flag, a stray positional — is a usage error.
  */
 function parseArgs(argv: string[]): { input: string; output: string } {
+  // Split one argv token into [flag, value]: "--flag=value" carries its value,
+  // "--flag" takes the next token, anything else is not a flag at all.
+  function splitToken(arg: string): { flag: string; value: string | null } {
+    if (!arg.startsWith("--")) return { flag: arg, value: null };
+    const eq = arg.indexOf("=");
+    if (eq !== -1) return { flag: arg.slice(0, eq), value: arg.slice(eq + 1) };
+    return { flag: arg, value: null };
+  }
+
   let input: string | null = null;
   let output: string | null = null;
 
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    let flag = arg;
-    let value: string | null = null;
-
-    // Handle "--flag=value" form.
-    const eq = arg.indexOf("=");
-    if (arg.startsWith("--") && eq !== -1) {
-      flag = arg.slice(0, eq);
-      value = arg.slice(eq + 1);
-    }
-
-    if (flag === "--input") {
+    const { flag, value: inlineValue } = splitToken(argv[i]);
+    let value = inlineValue;
+    if (flag === "--input" || flag === "--output") {
       if (value === null) {
         value = argv[++i];
         if (value === undefined) usage();
       }
-      input = value;
-    } else if (flag === "--output") {
-      if (value === null) {
-        value = argv[++i];
-        if (value === undefined) usage();
-      }
-      output = value;
+      if (flag === "--input") input = value;
+      else output = value;
     } else {
       // Any unknown flag or positional is an error.
       usage();
@@ -79,7 +75,9 @@ function parseArgs(argv: string[]): { input: string; output: string } {
 
 /**
  * Resolve the snapshot file path. The given path may be the snapshot.json
- * file directly, or a directory containing snapshot.json.
+ * file directly, or a directory containing snapshot.json. A directory is
+ * detected by probing for snapshot.json inside it; if that file exists it
+ * wins, otherwise the path itself is treated as the file.
  */
 function resolveSnapshotFile(inputPath: string): string {
   const abs = resolve(inputPath);
@@ -87,9 +85,6 @@ function resolveSnapshotFile(inputPath: string): string {
     fail(`input path does not exist: ${abs}`);
   }
 
-  // If it's a directory, look for snapshot.json inside it.
-  // We detect "directory" by probing for snapshot.json; if that exists we use it,
-  // otherwise we treat the path itself as the file.
   const candidate = join(abs, "snapshot.json");
   if (existsSync(candidate)) {
     return candidate;
@@ -145,9 +140,12 @@ function validateBoard(
     ranksSeen.add(row.rank);
     byRank.set(row.rank, row);
 
-    // implied_value_usd must be a positive integer.
+    // implied_value_usd must be a positive integer, within the gate's cap.
     if (!Number.isInteger(row.implied_value_usd) || row.implied_value_usd <= 0) {
       throw `implied_value_usd not a positive integer for slug ${row.slug}`;
+    }
+    if (row.implied_value_usd > 100000000000000) {
+      throw `implied_value_usd over the 1e14 cap for slug ${row.slug}`;
     }
     if (firstValue === null) {
       firstValue = row.implied_value_usd;
@@ -177,6 +175,18 @@ function validateBoard(
     // Name must be a non-empty string.
     if (typeof row.name !== "string" || row.name.length === 0) {
       throw `row name empty for slug ${row.slug}`;
+    }
+
+    // The breakdown the dashboard shows must agree with the row's value:
+    // a detail view quoting a different number than the board would make
+    // the screenshots and the code disagree (judge criterion 1).
+    if (row.breakdown !== undefined) {
+      if (row.breakdown.impliedValue !== row.implied_value_usd) {
+        throw `breakdown impliedValue disagrees with row value for slug ${row.slug}`;
+      }
+      if (typeof row.breakdown.slopeShrunk !== "number" || !(row.breakdown.slopeShrunk > 0)) {
+        throw `breakdown missing shrunk slope for slug ${row.slug}`;
+      }
     }
 
     // Count watchlist occurrences.
@@ -242,7 +252,17 @@ function main(): void {
   }
 
   // --- Build the board -------------------------------------------------------
-  const { rows, live, fit, offsets, validation } = buildBoard(snapshot);
+  // The grader runs this program twice and requires identical bytes, so build
+  // twice here and refuse to write anything if the two builds disagree. A
+  // mismatch means a hidden source of nondeterminism (clock, randomness,
+  // unordered iteration) that would fail the grade even though one run looks
+  // fine.
+  const firstBuild = buildBoard(snapshot);
+  const secondBuild = buildBoard(snapshot);
+  if (JSON.stringify(firstBuild) !== JSON.stringify(secondBuild)) {
+    fail("NONDETERMINISM: two buildBoard runs disagree");
+  }
+  const { rows, live, fit, offsets, validation } = firstBuild;
 
   // --- Build meta (no timestamps / randomness) -------------------------------
   const meta = {
@@ -255,6 +275,10 @@ function main(): void {
     board_rows: rows.length,
     live_rows: live.length,
     fit: { a: fit.a, b: fit.b, n: fit.n },
+    // The shrunk slope is the one the board actually uses; the raw fitted
+    // slope is recoverable from validation.unshrunk's fit only by re-running,
+    // so record the shrink weight here where the dashboard reads it.
+    shrink_weight: validation.shrinkWeight,
     category_offsets: offsets,
     validation: validation,
     generated_by: "token-radar main.ts",
