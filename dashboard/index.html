@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Launch Radar — pre-token protocols ranked by implied value</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="top">
+  <div class="wrap">
+    <h1>Token Launch Radar</h1>
+    <p class="sub">Pre-token protocols, ranked by the value a token would carry if the protocol's record stayed as it is. An implied value is this radar's own estimate — never a prediction that a token will launch, or when.</p>
+    <p class="meta" id="meta-line">Loading snapshot…</p>
+    <p class="counts" id="counts-line"></p>
+  </div>
+</header>
+<main class="wrap">
+  <nav class="tabs" role="tablist">
+    <button id="tab-board" class="tab active" type="button">Ranked board</button>
+    <button id="tab-live" class="tab" type="button">Live tokens</button>
+    <button id="tab-method" class="tab" type="button">Methodology</button>
+  </nav>
+
+  <section id="view-board">
+    <div class="controls">
+      <input id="q" type="search" placeholder="Search name or slug…" aria-label="Search protocols">
+      <select id="f-cat" aria-label="Filter by category"><option value="">All categories</option></select>
+      <select id="f-chain" aria-label="Filter by chain"><option value="">All chains</option></select>
+      <label class="chk"><input id="f-watch" type="checkbox"> Watchlist only</label>
+      <label class="min">Min TVL $ <input id="f-min-tvl" type="number" min="0" step="1000000" placeholder="0"></label>
+      <span id="result-count" class="result-count"></span>
+    </div>
+    <p class="note">Every row below records no token. Click a row for the model breakdown and farm plan. Click a column header to sort.</p>
+    <div class="table-wrap">
+      <table id="board">
+        <thead><tr>
+          <th data-sort="rank">Rank</th>
+          <th data-sort="name">Protocol</th>
+          <th data-sort="category">Category</th>
+          <th>Chains</th>
+          <th data-sort="tvl_usd">TVL</th>
+          <th data-sort="change_7d">7d</th>
+          <th data-sort="age_days">Age</th>
+          <th data-sort="implied_value_usd">Implied value</th>
+          <th>Status</th>
+        </tr></thead>
+        <tbody id="board-body"></tbody>
+      </table>
+    </div>
+    <p class="empty" id="board-empty" hidden>No protocols match these filters.</p>
+  </section>
+
+  <section id="view-live" hidden>
+    <p class="note">These protocols already record a token, so they are NOT ranked on the board. Their market caps below are the market's own values, shown for contrast — the board's implied values are this radar's estimates for protocols that record no token.</p>
+    <div class="table-wrap">
+      <table id="live-table">
+        <thead><tr><th>#</th><th>Protocol</th><th>Category</th><th>Chains</th><th>TVL</th><th>7d</th><th>Market cap</th></tr></thead>
+        <tbody id="live-body"></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="view-method" hidden>
+    <h2>How the radar works</h2>
+    <div id="method-body"></div>
+  </section>
+</main>
+
+<div id="detail" class="overlay" hidden>
+  <div class="panel" role="dialog" aria-modal="true" aria-labelledby="detail-title">
+    <button id="detail-close" class="close" type="button" aria-label="Close">×</button>
+    <div id="detail-body"></div>
+  </div>
+</div>
+
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
